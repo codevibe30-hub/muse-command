@@ -48,7 +48,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Muse Command v0.2 — prototipe.
+ * Muse Command v0.3 — prototipe.
  *
  * Muse (maks 2 akun, sesi terpisah) = otak. Web target bebas = tangan.
  * Agent memberi perintah lewat blok ```apk-command JSON``` di chat Muse;
@@ -170,7 +170,7 @@ class MainActivity : Activity() {
 
         showTab(0)
         restoreLog()
-        log("Muse Command v0.2 siap. Perintah dari Muse dibaca otomatis dari kedua akun.")
+        log("Muse Command v0.3 siap. Perintah dari Muse dibaca otomatis dari kedua akun.")
         handler.postDelayed(pollRunnable, 6000)
     }
 
@@ -961,37 +961,96 @@ class MainActivity : Activity() {
             if(!S.selector) return null;
             try { return document.querySelector(S.selector); } catch(e){ return null; }
           }
+          function labelOf(el){
+            return ((el.innerText || '') + ' ' + (el.value || '') + ' ' +
+              (el.getAttribute('placeholder') || '') + ' ' +
+              (el.getAttribute('aria-label') || '') + ' ' +
+              (el.getAttribute('title') || '')).trim().toLowerCase();
+          }
+          function interactive(el){
+            var cur = el;
+            while(cur && cur !== document.body){
+              if(cur.matches && cur.matches(
+                'button,a,[role="button"],[role="textbox"],textarea,input,' +
+                '[contenteditable]:not([contenteditable="false"]),[tabindex]'))
+                return cur;
+              cur = cur.parentElement;
+            }
+            return el;
+          }
           function byText(){
             if(!S.text) return null;
             var want = String(S.text).toLowerCase();
             var els = document.querySelectorAll(
-              'button,a,[role="button"],input[type="submit"],input[type="button"],[aria-label]');
-            var best = null;
+              'button,a,[role="button"],[role="textbox"],textarea,input,' +
+              '[contenteditable]:not([contenteditable="false"]),' +
+              '[aria-label],[placeholder],[title]');
+            var best = null, bestScore = -1;
             for(var i=0;i<els.length;i++){
               var el = els[i];
               if(!visible(el)) continue;
-              var label = (el.innerText || el.value ||
-                el.getAttribute('aria-label') || '').trim().toLowerCase();
-              if(label === want) return el;
-              if(!best && label.indexOf(want) >= 0) best = el;
+              var label = labelOf(el);
+              if(!label || label.indexOf(want) < 0) continue;
+              var score = label === want ? 100 : 50;
+              if((el.getAttribute('placeholder') || '').toLowerCase() === want)
+                score += 40;
+              if((el.getAttribute('aria-label') || '').toLowerCase() === want)
+                score += 40;
+              score -= Math.min(30, label.length / 20);
+              if(score > bestScore){ bestScore = score; best = el; }
             }
-            return best;
+            return best ? interactive(best) : null;
+          }
+          function promptCandidates(){
+            var els = document.querySelectorAll(
+              'textarea,[contenteditable]:not([contenteditable="false"]),' +
+              '[role="textbox"],input[type="text"],input[type="search"],input:not([type])');
+            var out = [];
+            var hint = /(buat|create|prompt|deskripsi|ingin|tulis|message|pesan|describe|generate)/i;
+            for(var i=0;i<els.length;i++){
+              var el = els[i];
+              if(!visible(el) || el.disabled || el.readOnly) continue;
+              var ph = el.getAttribute('placeholder') || '';
+              var aria = el.getAttribute('aria-label') || '';
+              var r = el.getBoundingClientRect();
+              var score = 0;
+              if(S.placeholder && (ph + ' ' + aria).toLowerCase()
+                  .indexOf(String(S.placeholder).toLowerCase()) >= 0) score += 100;
+              if(hint.test(ph + ' ' + aria)) score += 60;
+              if(el.tagName === 'TEXTAREA') score += 25;
+              if(el.isContentEditable) score += 20;
+              if(el.getAttribute('role') === 'textbox') score += 15;
+              score += Math.min(25, r.bottom / Math.max(1, window.innerHeight) * 25);
+              score += Math.min(15, r.width / Math.max(1, window.innerWidth) * 15);
+              if(/search|cari|email|password|nama|name/i.test(ph + ' ' + aria))
+                score -= 50;
+              out.push({el: el, score: score, ph: ph, aria: aria});
+            }
+            out.sort(function(a,b){ return b.score - a.score; });
+            return out;
+          }
+          function candidateDiag(cands){
+            if(!cands.length) return 'kandidat 0';
+            var parts = [];
+            for(var i=0;i<Math.min(3, cands.length);i++){
+              var c = cands[i];
+              parts.push(c.el.tagName.toLowerCase() +
+                (c.el.getAttribute('role') ? '/' + c.el.getAttribute('role') : '') +
+                ' ph="' + (c.ph || c.aria || '-').slice(0,40) + '" skor ' +
+                Math.round(c.score));
+            }
+            return 'kandidat ' + cands.length + ': ' + parts.join(' | ');
           }
           function inputEl(){
             var el = bySelector();
             if(el) return el;
-            var els = document.querySelectorAll(
-              'textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"],input[type="text"],input:not([type])');
-            var want = String(S.placeholder || S.text || '').toLowerCase();
-            var best = null;
-            for(var i=0;i<els.length;i++){
-              if(!visible(els[i])) continue;
-              var ph = (els[i].getAttribute('placeholder') ||
-                els[i].getAttribute('aria-label') || '').toLowerCase();
-              if(want && ph.indexOf(want) >= 0) return els[i];
-              if(!best) best = els[i];
-            }
-            return best;
+            var cands = promptCandidates();
+            return cands.length ? cands[0].el : null;
+          }
+          function currentValue(el){
+            return el.isContentEditable
+              ? (el.innerText || el.textContent || '')
+              : (el.value || '');
           }
           function setValue(el, value){
             el.focus();
@@ -1020,26 +1079,56 @@ class MainActivity : Activity() {
                 return;
               }
               var el = bySelector() || byText();
-              if(!el){ done('GAGAL elemen klik tidak ketemu: ' + (S.text || S.selector || '')); return; }
+              if(!el){ done('GAGAL elemen klik tidak ketemu: ' + (S.text || S.selector || '') +
+                ' (' + candidateDiag(promptCandidates()) + ')'); return; }
               el.scrollIntoView({block:'center'});
               setTimeout(function(){
+                el.focus && el.focus();
                 el.click();
-                done('OK klik ' + ((el.innerText || el.value ||
-                  el.getAttribute('aria-label') || el.tagName) + '').trim().slice(0,80));
+                done('OK klik ' + ((el.getAttribute('placeholder') ||
+                  el.getAttribute('aria-label') || el.innerText || el.value ||
+                  el.tagName) + '').trim().slice(0,80));
               }, 300);
             } else if(S.action === 'type'){
-              var input = inputEl();
-              if(!input){ done('GAGAL kotak isi tidak ketemu'); return; }
-              setValue(input, String(S.value || ''));
-              if(S.submit){
+              // Isi bisa di S.value ATAU S.text (perintah agent memakai text);
+              // S.placeholder khusus penunjuk kotak. Kosong = gagal, bukan OK.
+              var value = String(S.value != null ? S.value : (S.text || ''));
+              if(!value){ done('GAGAL type tanpa isi (value/text kosong)'); return; }
+              var cands = promptCandidates();
+              var input = bySelector() || (cands.length ? cands[0].el : null);
+              if(!input){ done('GAGAL kotak prompt tidak ketemu (' +
+                candidateDiag(cands) + ')'); return; }
+              var attempt = 0;
+              function tryFill(){
+                attempt++;
+                input.scrollIntoView({block:'center'});
+                input.focus && input.focus();
+                input.click && input.click();
                 setTimeout(function(){
-                  input.dispatchEvent(new KeyboardEvent('keydown',
-                    {key:'Enter', code:'Enter', keyCode:13, bubbles:true}));
-                  done('OK isi + Enter: ' + String(S.value || '').slice(0,80));
-                }, 300);
-              } else {
-                done('OK isi: ' + String(S.value || '').slice(0,80));
+                  setValue(input, value);
+                  setTimeout(function(){
+                    var now = currentValue(input).trim();
+                    if(now.indexOf(value.trim().slice(0,40)) >= 0){
+                      if(S.submit){
+                        input.dispatchEvent(new KeyboardEvent('keydown',
+                          {key:'Enter', code:'Enter', keyCode:13, bubbles:true}));
+                        done('OK isi terverifikasi + Enter: ' + value.slice(0,80));
+                      } else {
+                        done('OK isi terverifikasi: ' + value.slice(0,80));
+                      }
+                    } else if(attempt < 2){
+                      // Kotak mungkin belum aktif: klik kandidat lalu isi ulang.
+                      var c2 = promptCandidates();
+                      if(c2.length) input = c2[0].el;
+                      tryFill();
+                    } else {
+                      done('GAGAL isi tidak masuk (kotak tetap "' +
+                        now.slice(0,40) + '", ' + candidateDiag(cands) + ')');
+                    }
+                  }, 400);
+                }, 350);
               }
+              tryFill();
             } else if(S.action === 'scroll'){
               var y = S.y != null ? Number(S.y)
                 : (S.direction === 'up' ? -window.innerHeight : window.innerHeight);

@@ -48,7 +48,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Muse Command v0.1 — prototipe.
+ * Muse Command v0.2 — prototipe.
  *
  * Muse (maks 2 akun, sesi terpisah) = otak. Web target bebas = tangan.
  * Agent memberi perintah lewat blok ```apk-command JSON``` di chat Muse;
@@ -89,7 +89,13 @@ class MainActivity : Activity() {
 
     private var activeAccount = 0
     private var multiProfile = false
-    private var baselineDone = false
+    // Baseline per akun, hanya sekali sesudah aplikasi start. Ganti akun
+    // TIDAK boleh me-reset ini: di v0.1 reset itu menelan perintah baru
+    // sebagai "perintah lama" tiap beliau berpindah akun 1/2.
+    private val baselineDoneAccounts = booleanArrayOf(false, false)
+    private val diagPerAccount = arrayOf("", "")
+    private var lastDiagSignature = ""
+    private var lastDiagAt = 0L
     private var running = false
     private var stopRequested = false
     private var pendingStepId: String? = null
@@ -164,7 +170,7 @@ class MainActivity : Activity() {
 
         showTab(0)
         restoreLog()
-        log("Muse Command v0.1 siap. Perintah dari Muse dibaca otomatis dari tab Muse.")
+        log("Muse Command v0.2 siap. Perintah dari Muse dibaca otomatis dari kedua akun.")
         handler.postDelayed(pollRunnable, 6000)
     }
 
@@ -444,7 +450,6 @@ class MainActivity : Activity() {
             wv.visibility = if (i == index) View.VISIBLE else View.GONE
         }
         paintAccountButtons()
-        baselineDone = false
         log("Akun Muse aktif: ${index + 1}")
     }
 
@@ -578,49 +583,177 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Polling KEDUA akun Muse, bukan hanya yang aktif.
+     *
+     * Akar kegagalan v0.1 (log Baginda Raja 2026-12-23 18:24 WIB):
+     * 1. Regex lama mewajibkan pagar ``` di innerText, padahal blok kode
+     *    yang sudah dirender halaman chat tidak lagi membawa pagar itu —
+     *    yang terlihat hanya label "apk-command" + isi JSON. Pola tidak
+     *    pernah cocok, perintah tidak pernah terdeteksi.
+     * 2. switchAccount() me-reset baseline, jadi perintah yang sudah ada
+     *    di chat ditelan sebagai "perintah lama" tiap ganti akun 1/2.
+     * 3. Hanya akun aktif yang dipolling.
+     */
     private fun pollClaude() {
         if (running) return
-        val wv = museViews[activeAccount]
-        wv.evaluateJavascript(
-            "(function(){return document.body ? document.body.innerText.slice(-30000) : '';})()"
-        ) { raw ->
-            val text = try {
-                JSONObject("{\"v\":$raw}").optString("v")
+        for (account in museViews.indices) pollAccount(account)
+    }
+
+    private fun pollAccount(account: Int) {
+        val js = """
+        (function(){
+          var text = document.body ? document.body.innerText : '';
+          var codes = document.querySelectorAll('pre,code').length;
+          return JSON.stringify({
+            text: text.slice(-60000),
+            codeBlocks: codes,
+            hasPattern: /apk[-_ ]?command/i.test(text),
+            host: location.host,
+            ready: document.readyState
+          });
+        })()
+        """.trimIndent()
+        museViews[account].evaluateJavascript(js) { raw ->
+            val payload = try {
+                val outer = JSONObject("{\"v\":$raw}").optString("v")
+                if (outer.isEmpty()) null else JSONObject(outer)
             } catch (e: Exception) {
-                ""
+                null
             }
-            if (text.isEmpty()) return@evaluateJavascript
+            if (payload == null) {
+                diag(account, "halaman belum kebaca")
+                return@evaluateJavascript
+            }
+            val text = payload.optString("text")
             val blocks = extractBlocks(text)
-            if (!baselineDone) {
-                baselineDone = true
-                blocks.forEach { seenHashes.add(hash(it)) }
+            diag(
+                account,
+                "blok kode ${payload.optInt("codeBlocks")}, pola apk-command " +
+                    (if (payload.optBoolean("hasPattern")) "ada" else "tidak ada") +
+                    ", perintah kebaca ${blocks.size}, host " +
+                    payload.optString("host").ifEmpty { "-" }
+            )
+            if (text.isEmpty()) return@evaluateJavascript
+            if (!baselineDoneAccounts[account]) {
+                baselineDoneAccounts[account] = true
+                blocks.forEach { seenHashes.add(commandHash(it)) }
                 persistSeen()
                 if (blocks.isNotEmpty()) {
-                    log("Perintah lama di chat dilewati (${blocks.size}), nunggu perintah baru.")
+                    log(
+                        "Akun ${account + 1}: perintah lama di chat dilewati " +
+                            "(${blocks.size}), nunggu perintah baru."
+                    )
                 }
                 return@evaluateJavascript
             }
             for (block in blocks) {
-                val h = hash(block)
+                val h = commandHash(block)
                 if (seenHashes.contains(h)) continue
                 seenHashes.add(h)
                 persistSeen()
                 val steps = parseCommands(block)
                 if (steps == null || steps.length() == 0) {
-                    log("Blok apk-command ketemu tapi JSON tidak kebaca.")
+                    log(
+                        "Akun ${account + 1}: pola apk-command ketemu tapi " +
+                            "JSON steps tidak kebaca."
+                    )
                 } else {
-                    log("Perintah baru dari Muse: ${steps.length()} langkah.")
-                    requestRun(steps, source = "muse")
+                    log(
+                        "Perintah baru dari Muse akun ${account + 1}: " +
+                            "${steps.length()} langkah."
+                    )
+                    requestRun(steps, source = "muse", account = account)
                 }
             }
         }
     }
 
+    /**
+     * Diagnostik polling ringkas tanpa isi chat: ditulis saat keadaan
+     * berubah atau tiap 30 detik, supaya log tidak banjir tiap 5 detik.
+     */
+    private fun diag(account: Int, state: String) {
+        diagPerAccount[account] = "akun ${account + 1}: $state"
+        val signature = diagPerAccount.joinToString(" | ")
+        val now = System.currentTimeMillis()
+        if (signature != lastDiagSignature || now - lastDiagAt >= 30000) {
+            lastDiagSignature = signature
+            lastDiagAt = now
+            log("Polling Muse — $signature")
+        }
+    }
+
+    /**
+     * Ekstraksi toleran dari seluruh teks halaman chat:
+     * - blok berpagar ```apk-command ... ``` (teks polos/manual),
+     * - label "apk-command" hasil render blok kode + JSON sesudahnya,
+     * - JSON {"steps":[...]} polos tanpa label,
+     * dengan JSON diambil seimbang kurungnya walau terpotong baris.
+     */
     private fun extractBlocks(text: String): List<String> {
         val out = mutableListOf<String>()
-        val regex = Regex("```apk-command\\s*([\\s\\S]*?)```")
-        regex.findAll(text).forEach { out.add(it.groupValues[1].trim()) }
+        val normalized = normalizeCommandText(text)
+        val label = Regex("(?i)apk[-_ ]?command")
+        for (match in label.findAll(normalized)) {
+            val json = extractBalancedJson(normalized, match.range.last + 1)
+            if (json != null && json !in out) out.add(json)
+        }
+        var searchFrom = 0
+        while (true) {
+            val idx = normalized.indexOf("\"steps\"", searchFrom)
+            if (idx < 0) break
+            val brace = normalized.lastIndexOf('{', idx)
+            if (brace >= 0) {
+                val json = extractBalancedJson(normalized, brace)
+                if (json != null && json !in out) out.add(json)
+            }
+            searchFrom = idx + 7
+        }
         return out
+    }
+
+    private fun normalizeCommandText(text: String): String = text
+        .replace('\u201C', '"').replace('\u201D', '"')
+        .replace('\u2018', '\'').replace('\u2019', '\'')
+        .replace("\u00A0", " ")
+
+    /** Ambil objek/array JSON seimbang mulai dari { atau [ pertama. */
+    private fun extractBalancedJson(text: String, from: Int): String? {
+        var start = -1
+        var i = from
+        while (i < text.length && i < from + 400) {
+            if (text[i] == '{' || text[i] == '[') { start = i; break }
+            i++
+        }
+        if (start < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var j = start
+        while (j < text.length) {
+            val c = text[j]
+            when {
+                escaped -> escaped = false
+                c == '\\' && inString -> escaped = true
+                c == '"' -> inString = !inString
+                !inString && (c == '{' || c == '[') -> depth++
+                !inString && (c == '}' || c == ']') -> {
+                    depth--
+                    if (depth == 0) return text.substring(start, j + 1)
+                }
+            }
+            j++
+        }
+        return null
+    }
+
+    /** Hash dedupe dari isi perintah ternormalisasi, bukan teks mentah. */
+    private fun commandHash(block: String): String {
+        val steps = parseCommands(block)
+        val canonical = steps?.toString()
+            ?: normalizeCommandText(block).replace(Regex("\\s+"), "")
+        return hash(canonical)
     }
 
     private fun hash(s: String): String =
@@ -634,9 +767,15 @@ class MainActivity : Activity() {
 
     /** Terima blok apk-command, {"steps":[...]}, [...] atau satu objek aksi. */
     private fun parseCommands(raw: String): JSONArray? {
-        var s = raw.trim()
-        val blocks = extractBlocks(s)
-        if (blocks.isNotEmpty()) s = blocks.last()
+        var s = normalizeCommandText(raw).trim()
+            .removePrefix("```apk-command").removePrefix("```")
+            .removeSuffix("```").trim()
+        if (!s.startsWith("{") && !s.startsWith("[")) {
+            val blocks = extractBlocks(s)
+            if (blocks.isNotEmpty()) s = blocks.last()
+        }
+        // Toleransi koma menggantung sebelum } atau ].
+        s = s.replace(Regex(",\\s*([}\\]])"), "$1")
         return try {
             when {
                 s.startsWith("[") -> JSONArray(s)
@@ -682,7 +821,7 @@ class MainActivity : Activity() {
         return sb.toString().trim()
     }
 
-    private fun requestRun(steps: JSONArray, source: String) {
+    private fun requestRun(steps: JSONArray, source: String, account: Int = activeAccount) {
         if (running) {
             log("Masih ada rangkaian jalan, perintah baru ditolak.")
             return
@@ -690,7 +829,7 @@ class MainActivity : Activity() {
         val dangerous = isDangerous(steps)
         val auto = prefs.getBoolean("autoRun", false)
         if (auto && !dangerous) {
-            runSteps(steps, source)
+            runSteps(steps, source, account)
             return
         }
         showTab(2)
@@ -700,30 +839,30 @@ class MainActivity : Activity() {
                 else "Jalanin perintah ini?"
             )
             .setMessage(describe(steps))
-            .setPositiveButton("Jalanin") { _, _ -> runSteps(steps, source) }
+            .setPositiveButton("Jalanin") { _, _ -> runSteps(steps, source, account) }
             .setNegativeButton("Tolak") { _, _ ->
                 log("Perintah ditolak pemilik.")
                 if (source == "muse") {
-                    sendToClaude("[Muse Command] Perintah ditolak pemilik, tidak dijalankan.")
+                    sendToClaude("[Muse Command] Perintah ditolak pemilik, tidak dijalankan.", account)
                 }
             }
             .show()
     }
 
-    private fun runSteps(steps: JSONArray, source: String) {
+    private fun runSteps(steps: JSONArray, source: String, account: Int = activeAccount) {
         running = true
         stopRequested = false
         showTab(1)
         log("Mulai ${steps.length()} langkah (sumber: $source).")
         val results = mutableListOf<String>()
-        runStep(steps, 0, source, results)
+        runStep(steps, 0, source, account, results)
     }
 
     private fun runStep(
-        steps: JSONArray, index: Int, source: String, results: MutableList<String>
+        steps: JSONArray, index: Int, source: String, account: Int, results: MutableList<String>
     ) {
         if (stopRequested || index >= steps.length()) {
-            finishRun(source, results, stopped = stopRequested)
+            finishRun(source, account, results, stopped = stopRequested)
             return
         }
         val step = steps.optJSONObject(index) ?: JSONObject()
@@ -744,7 +883,7 @@ class MainActivity : Activity() {
                 log("  gagal: $msg")
                 results.add("${index + 1}. $action: GAGAL $msg")
                 handler.postDelayed(
-                    { runStep(steps, index + 1, source, results) }, 800
+                    { runStep(steps, index + 1, source, account, results) }, 800
                 )
             }
         }
@@ -758,7 +897,7 @@ class MainActivity : Activity() {
                 log("  $result")
                 results.add("${index + 1}. $action: $result")
                 handler.postDelayed(
-                    { runStep(steps, index + 1, source, results) }, 800
+                    { runStep(steps, index + 1, source, account, results) }, 800
                 )
             }
         }
@@ -790,7 +929,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun finishRun(source: String, results: List<String>, stopped: Boolean) {
+    private fun finishRun(source: String, account: Int, results: List<String>, stopped: Boolean) {
         running = false
         val summary = buildString {
             append("[Muse Command] Hasil perintah")
@@ -801,7 +940,7 @@ class MainActivity : Activity() {
         }
         log(summary)
         showTab(2)
-        if (source == "muse") sendToClaude(summary)
+        if (source == "muse") sendToClaude(summary, account)
     }
 
     /** JS satu langkah di Target; hasil balik lewat bridge. */
@@ -1107,8 +1246,8 @@ class MainActivity : Activity() {
         showTab(0)
     }
 
-    private fun sendToClaude(message: String) {
-        val wv = museViews[activeAccount]
+    private fun sendToClaude(message: String, account: Int = activeAccount) {
+        val wv = museViews[account]
         val js = """
         (function(){
           var MSG = ${JSONObject.quote(message.take(3500))};
@@ -1173,7 +1312,7 @@ class MainActivity : Activity() {
         })();
         """.trimIndent()
         wv.evaluateJavascript(js, null)
-        log("Hasil dikirim balik ke Muse (akun ${activeAccount + 1}). " +
+        log("Hasil dikirim balik ke Muse (akun ${account + 1}). " +
             "Kalau tidak muncul di chat, selector composer belum cocok — " +
             "salin dari log ini manual.")
     }

@@ -629,7 +629,7 @@ class MainActivity : Activity() {
             .joinToString("") { "%02x".format(it) }
 
     private fun persistSeen() {
-        prefs.edit().putStringSet("seen", seenHashes.takeLast(200).toSet()).apply()
+        prefs.edit().putStringSet("seen", seenHashes.toList().takeLast(200).toSet()).apply()
     }
 
     /** Terima blok apk-command, {"steps":[...]}, [...] atau satu objek aksi. */

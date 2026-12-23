@@ -1,0 +1,1022 @@
+package com.kuro.musecommand
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.DownloadManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Base64
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Muse Command v0.1 — prototipe.
+ *
+ * Muse (maks 2 akun, sesi terpisah) = otak. Web target bebas = tangan.
+ * Agent memberi perintah lewat blok ```apk-command JSON``` di chat Muse;
+ * aplikasi membacanya, minta setuju pemilik (default), menjalankan langkah
+ * di WebView Target lewat injeksi JS, lalu membalikkan hasil ke agent.
+ *
+ * Batas jujur prototipe: selector composer Muse dan elemen web target
+ * belum terbukti di halaman asli; semua kegagalan dilaporkan apa adanya
+ * di log Command, tidak ada klaim berhasil palsu.
+ */
+class MainActivity : Activity() {
+
+    private val bg = Color.parseColor("#0b0b0d")
+    private val card = Color.parseColor("#17181c")
+    private val card2 = Color.parseColor("#1c1d21")
+    private val blue = Color.parseColor("#2f7bff")
+    private val textMain = Color.WHITE
+    private val textMuted = Color.parseColor("#9aa0aa")
+    private val red = Color.parseColor("#ff3b30")
+    private val green = Color.parseColor("#34c759")
+
+    private lateinit var prefs: SharedPreferences
+    private val handler = Handler(Looper.getMainLooper())
+
+    private lateinit var museViews: Array<WebView>
+    private lateinit var targetView: WebView
+    private lateinit var musePane: FrameLayout
+    private lateinit var targetPane: LinearLayout
+    private lateinit var commandPane: LinearLayout
+    private lateinit var tabButtons: Array<Button>
+    private lateinit var accountButtons: Array<Button>
+    private lateinit var targetUrlInput: EditText
+    private lateinit var manualInput: EditText
+    private lateinit var logView: TextView
+    private lateinit var logScroll: ScrollView
+    private lateinit var autoSwitch: Switch
+    private lateinit var statusView: TextView
+
+    private var activeAccount = 0
+    private var multiProfile = false
+    private var baselineDone = false
+    private var running = false
+    private var stopRequested = false
+    private var pendingStepId: String? = null
+    private var stepTimeout: Runnable? = null
+    private val seenHashes = mutableSetOf<String>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("musecommand", Context.MODE_PRIVATE)
+        seenHashes.addAll(prefs.getStringSet("seen", emptySet()) ?: emptySet())
+        multiProfile = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+        }
+
+        val header = TextView(this).apply {
+            text = "Muse Command"
+            textSize = 20f
+            setTextColor(textMain)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(16), dp(14), dp(16), dp(4))
+        }
+        root.addView(header)
+        statusView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(textMuted)
+            setPadding(dp(16), 0, dp(16), dp(8))
+            text = if (multiProfile) {
+                "Sesi akun terpisah. Login sendiri di tab Muse."
+            } else {
+                "WebView HP ini tidak mendukung sesi terpisah — 2 akun bisa tercampur."
+            }
+        }
+        root.addView(statusView)
+
+        val content = FrameLayout(this)
+        root.addView(
+            content,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        )
+
+        musePane = buildMusePane()
+        targetPane = buildTargetPane()
+        commandPane = buildCommandPane()
+        content.addView(musePane, matchParent())
+        content.addView(targetPane, matchParent())
+        content.addView(commandPane, matchParent())
+
+        val tabs = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(card)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        tabButtons = arrayOf("Muse", "Target", "Command").mapIndexed { i, label ->
+            Button(this).apply {
+                text = label
+                isAllCaps = false
+                setOnClickListener { showTab(i) }
+                tabs.addView(
+                    this,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { setMargins(dp(4), 0, dp(4), 0) }
+                )
+            }
+        }.toTypedArray()
+        root.addView(tabs)
+        setContentView(root)
+
+        showTab(0)
+        restoreLog()
+        log("Muse Command v0.1 siap. Perintah dari Muse dibaca otomatis dari tab Muse.")
+        handler.postDelayed(pollRunnable, 6000)
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    // ---------- UI builders ----------
+
+    private fun matchParent() = FrameLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+    )
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun rounded(color: Int, radius: Int = 12): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radius).toFloat()
+        }
+
+    private fun styleButton(b: Button, primary: Boolean = false) {
+        b.isAllCaps = false
+        b.setTextColor(if (primary) Color.WHITE else textMain)
+        b.background = rounded(if (primary) blue else card2)
+        b.setPadding(dp(12), dp(8), dp(12), dp(8))
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun makeWebView(profile: String): WebView {
+        val wv = WebView(this)
+        if (multiProfile) {
+            try {
+                WebViewCompat.setProfile(wv, profile)
+            } catch (e: Exception) {
+                log("Profil $profile gagal dipasang: ${e.message}")
+            }
+        }
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            mediaPlaybackRequiresUserGesture = false
+            userAgentString = userAgentString.replace("; wv", "")
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        wv.webChromeClient = WebChromeClient()
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView, request: WebResourceRequest
+            ): Boolean = false
+        }
+        return wv
+    }
+
+    private fun buildMusePane(): FrameLayout {
+        val pane = FrameLayout(this)
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12), dp(4), dp(12), dp(8))
+        }
+        accountButtons = arrayOf("Akun 1", "Akun 2").mapIndexed { i, label ->
+            Button(this).apply {
+                text = label
+                styleButton(this)
+                setOnClickListener { switchAccount(i) }
+                bar.addView(
+                    this,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { setMargins(dp(4), 0, dp(4), 0) }
+                )
+            }
+        }.toTypedArray()
+        val reload = Button(this).apply {
+            text = "Muat ulang"
+            styleButton(this)
+            setOnClickListener { museViews[activeAccount].reload() }
+        }
+        bar.addView(reload)
+        column.addView(bar)
+
+        val holder = FrameLayout(this)
+        museViews = arrayOf(makeWebView("muse1"), makeWebView("muse2"))
+        museViews.forEachIndexed { i, wv ->
+            holder.addView(wv, matchParent())
+            wv.visibility = if (i == 0) View.VISIBLE else View.GONE
+            wv.loadUrl("https://muse.ai")
+        }
+        column.addView(
+            holder,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+        pane.addView(column, matchParent())
+        paintAccountButtons()
+        return pane
+    }
+
+    private fun buildTargetPane(): LinearLayout {
+        val pane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(12), dp(4), dp(12), dp(8))
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        targetUrlInput = EditText(this).apply {
+            hint = "Alamat web target, mis. https://labs.google/fx/tools/flow"
+            setHintTextColor(textMuted)
+            setTextColor(textMain)
+            background = rounded(card)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setSingleLine(true)
+            setText(prefs.getString("targetUrl", "https://labs.google/fx/tools/flow"))
+        }
+        bar.addView(
+            targetUrlInput,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val go = Button(this).apply {
+            text = "Buka"
+            styleButton(this, primary = true)
+            setOnClickListener { openTarget(targetUrlInput.text.toString()) }
+        }
+        bar.addView(go)
+        val reload = Button(this).apply {
+            text = "↻"
+            styleButton(this)
+            setOnClickListener { targetView.reload() }
+        }
+        bar.addView(reload)
+        pane.addView(bar)
+
+        targetView = makeWebView("target")
+        targetView.addJavascriptInterface(Bridge(), "MuseCommandBridge")
+        targetView.setDownloadListener { url, _, contentDisposition, mime, _ ->
+            handleDownload(url, contentDisposition, mime)
+        }
+        pane.addView(
+            targetView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+        targetView.loadUrl(
+            prefs.getString("targetUrl", "https://labs.google/fx/tools/flow")!!
+        )
+        return pane
+    }
+
+    private fun buildCommandPane(): LinearLayout {
+        val pane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(4), dp(12), dp(8))
+        }
+        val help = TextView(this).apply {
+            text = "Muse memberi perintah lewat blok apk-command di chat. " +
+                "Di sini bisa tes manual juga. Contoh:\n" +
+                "{\"steps\":[{\"action\":\"open\",\"url\":\"https://example.com\"}," +
+                "{\"action\":\"screenshot_text\"}]}"
+            textSize = 12f
+            setTextColor(textMuted)
+            setPadding(0, 0, 0, dp(8))
+        }
+        pane.addView(help)
+
+        manualInput = EditText(this).apply {
+            hint = "Perintah manual (JSON / blok apk-command)"
+            setHintTextColor(textMuted)
+            setTextColor(textMain)
+            background = rounded(card)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minLines = 3
+            gravity = Gravity.TOP
+        }
+        pane.addView(manualInput)
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val run = Button(this).apply {
+            text = "Jalanin manual"
+            styleButton(this, primary = true)
+            setOnClickListener {
+                val steps = parseCommands(manualInput.text.toString())
+                if (steps == null || steps.length() == 0) {
+                    toast("Perintah tidak kebaca. Pakai JSON steps.")
+                } else {
+                    requestRun(steps, source = "manual")
+                }
+            }
+        }
+        row.addView(
+            run,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { setMargins(0, 0, dp(4), 0) }
+        )
+        val stop = Button(this).apply {
+            text = "Stop"
+            styleButton(this)
+            setTextColor(red)
+            setOnClickListener {
+                stopRequested = true
+                log("Stop ditekan. Rangkaian berhenti sesudah langkah berjalan.")
+            }
+        }
+        row.addView(
+            stop,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { setMargins(dp(4), 0, 0, 0) }
+        )
+        pane.addView(row)
+
+        autoSwitch = Switch(this).apply {
+            text = "Jalanin otomatis tanpa minta setuju (perintah berbahaya tetap ditanya)"
+            setTextColor(textMain)
+            isChecked = prefs.getBoolean("autoRun", false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean("autoRun", checked).apply()
+                log("Otomatis " + if (checked) "ON" else "OFF (minta setuju dulu)")
+            }
+        }
+        pane.addView(autoSwitch)
+
+        val sendLog = Button(this).apply {
+            text = "Kirim log terakhir ke Muse"
+            styleButton(this)
+            setOnClickListener { sendToClaude(lastLogForClaude()) }
+        }
+        pane.addView(sendLog)
+
+        logView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(textMain)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = rounded(card)
+        }
+        logScroll = ScrollView(this).apply { addView(logView) }
+        pane.addView(
+            logScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                .apply { topMargin = dp(8) }
+        )
+        return pane
+    }
+
+    private fun showTab(index: Int) {
+        musePane.visibility = if (index == 0) View.VISIBLE else View.GONE
+        targetPane.visibility = if (index == 1) View.VISIBLE else View.GONE
+        commandPane.visibility = if (index == 2) View.VISIBLE else View.GONE
+        tabButtons.forEachIndexed { i, b -> styleButton(b, primary = i == index) }
+    }
+
+    private fun switchAccount(index: Int) {
+        activeAccount = index
+        museViews.forEachIndexed { i, wv ->
+            wv.visibility = if (i == index) View.VISIBLE else View.GONE
+        }
+        paintAccountButtons()
+        baselineDone = false
+        log("Akun Muse aktif: ${index + 1}")
+    }
+
+    private fun paintAccountButtons() {
+        if (!::accountButtons.isInitialized) return
+        accountButtons.forEachIndexed { i, b ->
+            styleButton(b, primary = i == activeAccount)
+        }
+    }
+
+    private fun toast(msg: String) =
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    // ---------- Target ----------
+
+    private fun normalizeUrl(raw: String): String {
+        var url = raw.trim()
+        if (url.isEmpty()) return url
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            url = "https://$url"
+        }
+        return url
+    }
+
+    private fun openTarget(raw: String) {
+        val url = normalizeUrl(raw)
+        if (url.isEmpty()) return
+        prefs.edit().putString("targetUrl", url).apply()
+        targetUrlInput.setText(url)
+        targetView.loadUrl(url)
+        log("Target dibuka: $url")
+    }
+
+    private fun handleDownload(url: String, disposition: String?, mime: String?) {
+        val name = URLUtil.guessFileName(url, disposition, mime)
+        log("Download mulai: $name")
+        when {
+            url.startsWith("blob:") || url.startsWith("data:") -> {
+                val js = """
+                    (function(){
+                      fetch(${JSONObject.quote(url)}).then(function(r){return r.blob();})
+                      .then(function(b){
+                        var fr = new FileReader();
+                        fr.onload = function(){
+                          var s = String(fr.result);
+                          MuseCommandBridge.onBlob(${JSONObject.quote(name)},
+                            b.type || '', s.substring(s.indexOf(',')+1));
+                        };
+                        fr.readAsDataURL(b);
+                      }).catch(function(e){
+                        MuseCommandBridge.onBlobError(String(e));
+                      });
+                    })();
+                """.trimIndent()
+                targetView.evaluateJavascript(js, null)
+            }
+            else -> {
+                try {
+                    val req = DownloadManager.Request(Uri.parse(url)).apply {
+                        setMimeType(mime)
+                        addRequestHeader(
+                            "Cookie",
+                            CookieManager.getInstance().getCookie(url) ?: ""
+                        )
+                        setNotificationVisibility(
+                            DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                        )
+                        setDestinationInExternalPublicDir(
+                            Environment.DIRECTORY_DOWNLOADS, "Muse Command/$name"
+                        )
+                        setTitle(name)
+                    }
+                    (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager)
+                        .enqueue(req)
+                    log("Download masuk antrean: Downloads/Muse Command/$name")
+                } catch (e: Exception) {
+                    log("Download gagal: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun saveBlob(name: String, mime: String, base64: String) {
+        try {
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+            if (bytes.size > 200 * 1024 * 1024) {
+                log("Download blob terlalu besar, dibatalkan.")
+                return
+            }
+            val safe = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifEmpty { "hasil" }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safe)
+                    put(MediaStore.Downloads.MIME_TYPE, mime.ifEmpty { "application/octet-stream" })
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/Muse Command"
+                    )
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                ) ?: throw IllegalStateException("MediaStore menolak")
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            } else {
+                val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Muse Command")
+                dir.mkdirs()
+                File(dir, safe).writeBytes(bytes)
+            }
+            log("Download tersimpan: Downloads/Muse Command/$safe (${bytes.size} byte)")
+        } catch (e: Exception) {
+            log("Simpan download gagal: ${e.message}")
+        }
+    }
+
+    // ---------- Baca perintah dari Muse ----------
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            pollClaude()
+            handler.postDelayed(this, 5000)
+        }
+    }
+
+    private fun pollClaude() {
+        if (running) return
+        val wv = museViews[activeAccount]
+        wv.evaluateJavascript(
+            "(function(){return document.body ? document.body.innerText.slice(-30000) : '';})()"
+        ) { raw ->
+            val text = try {
+                JSONObject("{\"v\":$raw}").optString("v")
+            } catch (e: Exception) {
+                ""
+            }
+            if (text.isEmpty()) return@evaluateJavascript
+            val blocks = extractBlocks(text)
+            if (!baselineDone) {
+                baselineDone = true
+                blocks.forEach { seenHashes.add(hash(it)) }
+                persistSeen()
+                if (blocks.isNotEmpty()) {
+                    log("Perintah lama di chat dilewati (${blocks.size}), nunggu perintah baru.")
+                }
+                return@evaluateJavascript
+            }
+            for (block in blocks) {
+                val h = hash(block)
+                if (seenHashes.contains(h)) continue
+                seenHashes.add(h)
+                persistSeen()
+                val steps = parseCommands(block)
+                if (steps == null || steps.length() == 0) {
+                    log("Blok apk-command ketemu tapi JSON tidak kebaca.")
+                } else {
+                    log("Perintah baru dari Muse: ${steps.length()} langkah.")
+                    requestRun(steps, source = "muse")
+                }
+            }
+        }
+    }
+
+    private fun extractBlocks(text: String): List<String> {
+        val out = mutableListOf<String>()
+        val regex = Regex("```apk-command\\s*([\\s\\S]*?)```")
+        regex.findAll(text).forEach { out.add(it.groupValues[1].trim()) }
+        return out
+    }
+
+    private fun hash(s: String): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(s.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
+    private fun persistSeen() {
+        prefs.edit().putStringSet("seen", seenHashes.takeLast(200).toSet()).apply()
+    }
+
+    /** Terima blok apk-command, {"steps":[...]}, [...] atau satu objek aksi. */
+    private fun parseCommands(raw: String): JSONArray? {
+        var s = raw.trim()
+        val blocks = extractBlocks(s)
+        if (blocks.isNotEmpty()) s = blocks.last()
+        return try {
+            when {
+                s.startsWith("[") -> JSONArray(s)
+                s.startsWith("{") -> {
+                    val obj = JSONObject(s)
+                    when {
+                        obj.has("steps") -> obj.getJSONArray("steps")
+                        obj.has("action") -> JSONArray().put(obj)
+                        else -> null
+                    }
+                }
+                else -> null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // ---------- Jalankan perintah ----------
+
+    private val dangerousWords = listOf(
+        "hapus", "delete", "bayar", "pay", "checkout", "beli", "buy",
+        "login", "sign in", "masuk akun", "transfer", "kirim uang",
+        "password", "otp", "verifikasi pembayaran"
+    )
+
+    private fun isDangerous(steps: JSONArray): Boolean {
+        val s = steps.toString().lowercase(Locale.ROOT)
+        return dangerousWords.any { s.contains(it) }
+    }
+
+    private fun describe(steps: JSONArray): String {
+        val sb = StringBuilder()
+        for (i in 0 until steps.length()) {
+            val o = steps.optJSONObject(i) ?: continue
+            sb.append(i + 1).append(". ").append(o.optString("action"))
+            val detail = o.optString("text").ifEmpty {
+                o.optString("url").ifEmpty { o.optString("selector") }
+            }
+            if (detail.isNotEmpty()) sb.append(" — ").append(detail.take(80))
+            sb.append("\n")
+        }
+        return sb.toString().trim()
+    }
+
+    private fun requestRun(steps: JSONArray, source: String) {
+        if (running) {
+            log("Masih ada rangkaian jalan, perintah baru ditolak.")
+            return
+        }
+        val dangerous = isDangerous(steps)
+        val auto = prefs.getBoolean("autoRun", false)
+        if (auto && !dangerous) {
+            runSteps(steps, source)
+            return
+        }
+        showTab(2)
+        AlertDialog.Builder(this)
+            .setTitle(
+                if (dangerous) "Perintah berbahaya — setujui?"
+                else "Jalanin perintah ini?"
+            )
+            .setMessage(describe(steps))
+            .setPositiveButton("Jalanin") { _, _ -> runSteps(steps, source) }
+            .setNegativeButton("Tolak") { _, _ ->
+                log("Perintah ditolak pemilik.")
+                if (source == "muse") {
+                    sendToClaude("[Muse Command] Perintah ditolak pemilik, tidak dijalankan.")
+                }
+            }
+            .show()
+    }
+
+    private fun runSteps(steps: JSONArray, source: String) {
+        running = true
+        stopRequested = false
+        showTab(1)
+        log("Mulai ${steps.length()} langkah (sumber: $source).")
+        val results = mutableListOf<String>()
+        runStep(steps, 0, source, results)
+    }
+
+    private fun runStep(
+        steps: JSONArray, index: Int, source: String, results: MutableList<String>
+    ) {
+        if (stopRequested || index >= steps.length()) {
+            finishRun(source, results, stopped = stopRequested)
+            return
+        }
+        val step = steps.optJSONObject(index) ?: JSONObject()
+        val action = step.optString("action")
+        log("Langkah ${index + 1}/${steps.length()}: $action")
+        val id = "step-$index-${System.currentTimeMillis()}"
+        pendingStepId = id
+        stepTimeout?.let { handler.removeCallbacks(it) }
+        val timeoutMs = when (action) {
+            "wait" -> (step.optLong("ms", 3000) + 10000).coerceAtMost(180000)
+            "open" -> 45000
+            else -> 60000
+        }
+        val timeout = Runnable {
+            if (pendingStepId == id) {
+                pendingStepId = null
+                val msg = "timeout ${timeoutMs / 1000} dtk"
+                log("  gagal: $msg")
+                results.add("${index + 1}. $action: GAGAL $msg")
+                handler.postDelayed(
+                    { runStep(steps, index + 1, source, results) }, 800
+                )
+            }
+        }
+        stepTimeout = timeout
+        handler.postDelayed(timeout, timeoutMs)
+
+        StepCallback.current = { result ->
+            if (pendingStepId == id) {
+                pendingStepId = null
+                stepTimeout?.let { handler.removeCallbacks(it) }
+                log("  $result")
+                results.add("${index + 1}. $action: $result")
+                handler.postDelayed(
+                    { runStep(steps, index + 1, source, results) }, 800
+                )
+            }
+        }
+
+        when (action) {
+            "open" -> {
+                val url = normalizeUrl(step.optString("url"))
+                if (url.isEmpty()) {
+                    StepCallback.current?.invoke("GAGAL url kosong")
+                } else {
+                    prefs.edit().putString("targetUrl", url).apply()
+                    targetUrlInput.setText(url)
+                    targetView.loadUrl(url)
+                    handler.postDelayed({
+                        StepCallback.current?.invoke("OK dibuka $url")
+                    }, 3500)
+                }
+            }
+            "wait" -> {
+                val ms = step.optLong("ms", 3000).coerceIn(0, 170000)
+                handler.postDelayed({
+                    StepCallback.current?.invoke("OK tunggu ${ms}ms")
+                }, ms)
+            }
+            "click", "type", "scroll", "screenshot_text", "download" -> {
+                targetView.evaluateJavascript(stepJs(id, step), null)
+            }
+            else -> StepCallback.current?.invoke("GAGAL aksi tidak dikenal: $action")
+        }
+    }
+
+    private fun finishRun(source: String, results: List<String>, stopped: Boolean) {
+        running = false
+        val summary = buildString {
+            append("[Muse Command] Hasil perintah")
+            if (stopped) append(" (dihentikan pemilik)")
+            append(":\n")
+            results.forEach { append(it).append("\n") }
+            append("URL target sekarang: ").append(targetView.url ?: "-")
+        }
+        log(summary)
+        showTab(2)
+        if (source == "muse") sendToClaude(summary)
+    }
+
+    /** JS satu langkah di Target; hasil balik lewat bridge. */
+    private fun stepJs(id: String, step: JSONObject): String {
+        val payload = JSONObject.quote(step.toString())
+        return """
+        (function(){
+          var ID = ${JSONObject.quote(id)};
+          var S = JSON.parse($payload);
+          function done(msg){ MuseCommandBridge.onStep(ID, String(msg).slice(0,1500)); }
+          function visible(el){
+            if(!el) return false;
+            var r = el.getBoundingClientRect();
+            var st = getComputedStyle(el);
+            return r.width>0 && r.height>0 && st.visibility!=='hidden' && st.display!=='none';
+          }
+          function bySelector(){
+            if(!S.selector) return null;
+            try { return document.querySelector(S.selector); } catch(e){ return null; }
+          }
+          function byText(){
+            if(!S.text) return null;
+            var want = String(S.text).toLowerCase();
+            var els = document.querySelectorAll(
+              'button,a,[role="button"],input[type="submit"],input[type="button"],[aria-label]');
+            var best = null;
+            for(var i=0;i<els.length;i++){
+              var el = els[i];
+              if(!visible(el)) continue;
+              var label = (el.innerText || el.value ||
+                el.getAttribute('aria-label') || '').trim().toLowerCase();
+              if(label === want) return el;
+              if(!best && label.indexOf(want) >= 0) best = el;
+            }
+            return best;
+          }
+          function inputEl(){
+            var el = bySelector();
+            if(el) return el;
+            var els = document.querySelectorAll(
+              'textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"],input[type="text"],input:not([type])');
+            var want = String(S.placeholder || S.text || '').toLowerCase();
+            var best = null;
+            for(var i=0;i<els.length;i++){
+              if(!visible(els[i])) continue;
+              var ph = (els[i].getAttribute('placeholder') ||
+                els[i].getAttribute('aria-label') || '').toLowerCase();
+              if(want && ph.indexOf(want) >= 0) return els[i];
+              if(!best) best = els[i];
+            }
+            return best;
+          }
+          function setValue(el, value){
+            el.focus();
+            if(el.isContentEditable){
+              document.execCommand('selectAll', false, null);
+              if(!document.execCommand('insertText', false, value)){
+                el.textContent = value;
+              }
+            } else {
+              var proto = el.tagName === 'TEXTAREA'
+                ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+              if(setter && setter.set) setter.set.call(el, value);
+              else el.value = value;
+            }
+            el.dispatchEvent(new InputEvent('input', {bubbles:true, data:value}));
+            el.dispatchEvent(new Event('change', {bubbles:true}));
+          }
+          try {
+            if(S.action === 'click' || S.action === 'download'){
+              if(S.action === 'download' && S.url){
+                var a = document.createElement('a');
+                a.href = S.url; a.download = '';
+                document.body.appendChild(a); a.click(); a.remove();
+                done('OK download dipicu ' + S.url);
+                return;
+              }
+              var el = bySelector() || byText();
+              if(!el){ done('GAGAL elemen klik tidak ketemu: ' + (S.text || S.selector || '')); return; }
+              el.scrollIntoView({block:'center'});
+              setTimeout(function(){
+                el.click();
+                done('OK klik ' + ((el.innerText || el.value ||
+                  el.getAttribute('aria-label') || el.tagName) + '').trim().slice(0,80));
+              }, 300);
+            } else if(S.action === 'type'){
+              var input = inputEl();
+              if(!input){ done('GAGAL kotak isi tidak ketemu'); return; }
+              setValue(input, String(S.value || ''));
+              if(S.submit){
+                setTimeout(function(){
+                  input.dispatchEvent(new KeyboardEvent('keydown',
+                    {key:'Enter', code:'Enter', keyCode:13, bubbles:true}));
+                  done('OK isi + Enter: ' + String(S.value || '').slice(0,80));
+                }, 300);
+              } else {
+                done('OK isi: ' + String(S.value || '').slice(0,80));
+              }
+            } else if(S.action === 'scroll'){
+              var y = S.y != null ? Number(S.y)
+                : (S.direction === 'up' ? -window.innerHeight : window.innerHeight);
+              window.scrollBy({top:y, behavior:'smooth'});
+              setTimeout(function(){ done('OK scroll ke y=' + Math.round(window.scrollY)); }, 600);
+            } else if(S.action === 'screenshot_text'){
+              var txt = (document.body ? document.body.innerText : '')
+                .replace(/\s+/g,' ').trim().slice(0,1200);
+              done('OK ' + document.title + ' | ' + location.href + ' | ' + txt);
+            } else {
+              done('GAGAL aksi tidak dikenal di JS: ' + S.action);
+            }
+          } catch(e){ done('GAGAL ' + e); }
+        })();
+        """.trimIndent()
+    }
+
+    object StepCallback {
+        var current: ((String) -> Unit)? = null
+    }
+
+    inner class Bridge {
+        @JavascriptInterface
+        fun onStep(id: String, result: String) {
+            handler.post { StepCallback.current?.invoke(result) }
+        }
+
+        @JavascriptInterface
+        fun onBlob(name: String, mime: String, base64: String) {
+            handler.post { saveBlob(name, mime, base64) }
+        }
+
+        @JavascriptInterface
+        fun onBlobError(err: String) {
+            handler.post { log("Download blob gagal: $err") }
+        }
+    }
+
+    // ---------- Balikkan hasil ke Muse ----------
+
+    private fun sendToClaude(message: String) {
+        val wv = museViews[activeAccount]
+        val js = """
+        (function(){
+          var MSG = ${JSONObject.quote(message.take(3500))};
+          var tries = 0;
+          function visible(el){
+            if(!el) return false;
+            var r = el.getBoundingClientRect();
+            return r.width>0 && r.height>0;
+          }
+          function composer(){
+            var els = document.querySelectorAll(
+              'textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"]');
+            var best = null, bestScore = -1;
+            for(var i=0;i<els.length;i++){
+              var el = els[i];
+              if(!visible(el)) continue;
+              var ph = (el.getAttribute('placeholder') ||
+                el.getAttribute('aria-label') || '').toLowerCase();
+              var score = el.getBoundingClientRect().bottom;
+              if(/pesan|message|chat|tulis|ask|reply|balas/.test(ph)) score += 100000;
+              if(score > bestScore){ bestScore = score; best = el; }
+            }
+            return best;
+          }
+          function setValue(el, value){
+            el.focus();
+            if(el.isContentEditable){
+              document.execCommand('selectAll', false, null);
+              if(!document.execCommand('insertText', false, value)){
+                el.textContent = value;
+              }
+            } else {
+              var setter = Object.getOwnPropertyDescriptor(
+                HTMLTextAreaElement.prototype, 'value');
+              if(setter && setter.set) setter.set.call(el, value);
+              else el.value = value;
+            }
+            el.dispatchEvent(new InputEvent('input', {bubbles:true, data:value}));
+          }
+          function attempt(){
+            tries++;
+            var box = composer();
+            if(!box){
+              if(tries < 20){ setTimeout(attempt, 1000); }
+              return;
+            }
+            setValue(box, MSG);
+            setTimeout(function(){
+              var btns = document.querySelectorAll('button,[role="button"]');
+              var send = null;
+              for(var i=0;i<btns.length;i++){
+                var label = (btns[i].getAttribute('aria-label') ||
+                  btns[i].innerText || '').toLowerCase();
+                if(visible(btns[i]) && /send|kirim/.test(label)){ send = btns[i]; break; }
+              }
+              if(send) send.click();
+              else box.dispatchEvent(new KeyboardEvent('keydown',
+                {key:'Enter', code:'Enter', keyCode:13, bubbles:true}));
+            }, 400);
+          }
+          attempt();
+        })();
+        """.trimIndent()
+        wv.evaluateJavascript(js, null)
+        log("Hasil dikirim balik ke Muse (akun ${activeAccount + 1}). " +
+            "Kalau tidak muncul di chat, selector composer belum cocok — " +
+            "salin dari log ini manual.")
+    }
+
+    // ---------- Log ----------
+
+    private fun restoreLog() {
+        val saved = prefs.getString("log", "") ?: ""
+        if (saved.isNotEmpty()) logView.text = saved
+    }
+
+    private fun log(msg: String) {
+        val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+        val line = "[$time] $msg"
+        val current = logView.text?.toString() ?: ""
+        val next = (if (current.isEmpty()) line else current + "\n" + line)
+            .takeLast(30000)
+        logView.text = next
+        prefs.edit().putString("log", next).apply()
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun lastLogForClaude(): String {
+        val text = logView.text?.toString() ?: ""
+        return "[Muse Command] Log terakhir:\n" + text.takeLast(2500)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        val wv = when {
+            musePane.visibility == View.VISIBLE -> museViews[activeAccount]
+            targetPane.visibility == View.VISIBLE -> targetView
+            else -> null
+        }
+        if (wv != null && wv.canGoBack()) wv.goBack()
+        else super.onBackPressed()
+    }
+}

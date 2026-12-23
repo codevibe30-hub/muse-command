@@ -399,6 +399,22 @@ class MainActivity : Activity() {
         }
         pane.addView(sendLog)
 
+        val sendResult = Button(this).apply {
+            text = "Kirim hasil download terakhir ke Muse (lampiran)"
+            styleButton(this, primary = true)
+            setOnClickListener { sendResultToClaude() }
+        }
+        pane.addView(sendResult)
+        val resultNote = TextView(this).apply {
+            text = "Hasil download dari Target dilampirkan ke chat Muse " +
+                "supaya agent bisa menariknya ke VM. Jalur lampiran composer " +
+                "belum terbukti di halaman Muse asli."
+            textSize = 11f
+            setTextColor(textMuted)
+            setPadding(0, dp(4), 0, 0)
+        }
+        pane.addView(resultNote)
+
         logView = TextView(this).apply {
             textSize = 12f
             setTextColor(textMain)
@@ -503,7 +519,10 @@ class MainActivity : Activity() {
                     }
                     (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager)
                         .enqueue(req)
-                    log("Download masuk antrean: Downloads/Muse Command/$name")
+                    rememberDownload(name, mime ?: "", null)
+                    log("Download masuk antrean: Downloads/Muse Command/$name. " +
+                        "Sesudah selesai, tombol Kirim hasil di tab Command " +
+                        "melampirkannya ke Muse.")
                 } catch (e: Exception) {
                     log("Download gagal: ${e.message}")
                 }
@@ -519,6 +538,7 @@ class MainActivity : Activity() {
                 return
             }
             val safe = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifEmpty { "hasil" }
+            var savedUri: Uri? = null
             if (Build.VERSION.SDK_INT >= 29) {
                 val values = ContentValues().apply {
                     put(MediaStore.Downloads.DISPLAY_NAME, safe)
@@ -532,12 +552,18 @@ class MainActivity : Activity() {
                     MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
                 ) ?: throw IllegalStateException("MediaStore menolak")
                 contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                savedUri = uri
             } else {
                 val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "Muse Command")
                 dir.mkdirs()
-                File(dir, safe).writeBytes(bytes)
+                val f = File(dir, safe)
+                f.writeBytes(bytes)
+                savedUri = Uri.fromFile(f)
             }
-            log("Download tersimpan: Downloads/Muse Command/$safe (${bytes.size} byte)")
+            rememberDownload(safe, mime, savedUri?.toString())
+            log("Download tersimpan: Downloads/Muse Command/$safe (${bytes.size} byte). " +
+                "Tombol Kirim hasil di tab Command melampirkannya ke Muse " +
+                "supaya bisa ditarik ke VM.")
         } catch (e: Exception) {
             log("Simpan download gagal: ${e.message}")
         }
@@ -914,6 +940,172 @@ class MainActivity : Activity() {
     }
 
     // ---------- Balikkan hasil ke Muse ----------
+
+    private fun rememberDownload(name: String, mime: String, uri: String?) {
+        prefs.edit()
+            .putString("lastDownloadName", name)
+            .putString("lastDownloadMime", mime)
+            .putString("lastDownloadUri", uri ?: "")
+            .putLong("lastDownloadAt", System.currentTimeMillis())
+            .apply()
+    }
+
+    /**
+     * Lampirkan hasil download terakhir ke chat Muse supaya agent di VM
+     * menerima file itu. Tanpa server upload: file dibaca dari Downloads
+     * milik aplikasi sendiri, diubah base64, lalu disuntikkan sebagai
+     * File ke input lampiran composer Muse (DataTransfer).
+     * Jujur: selector input lampiran Muse belum terbukti; kegagalan
+     * dilaporkan di log, tidak diklaim terkirim.
+     */
+    private fun sendResultToClaude() {
+        val name = prefs.getString("lastDownloadName", "") ?: ""
+        val mime = prefs.getString("lastDownloadMime", "") ?: ""
+        val uriStr = prefs.getString("lastDownloadUri", "") ?: ""
+        if (name.isEmpty()) {
+            toast("Belum ada hasil download dari Target.")
+            log("Kirim hasil: belum ada download tercatat.")
+            return
+        }
+        Thread {
+            var bytes: ByteArray? = null
+            var source = ""
+            try {
+                if (uriStr.isNotEmpty()) {
+                    contentResolver.openInputStream(Uri.parse(uriStr))?.use {
+                        bytes = it.readBytes()
+                    }
+                    source = uriStr
+                }
+                if (bytes == null && Build.VERSION.SDK_INT >= 29) {
+                    // DownloadManager menyimpan ke Downloads publik; cari
+                    // file milik aplikasi ini berdasarkan nama.
+                    val projection = arrayOf(
+                        MediaStore.Downloads._ID,
+                        MediaStore.Downloads.DISPLAY_NAME,
+                        MediaStore.Downloads.RELATIVE_PATH
+                    )
+                    contentResolver.query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        projection,
+                        MediaStore.Downloads.DISPLAY_NAME + "=?",
+                        arrayOf(name), null
+                    )?.use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val path = cursor.getString(2) ?: ""
+                            if (path.contains("Muse Command")) {
+                                val id = cursor.getLong(0)
+                                val uri = Uri.withAppendedPath(
+                                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                    id.toString()
+                                )
+                                contentResolver.openInputStream(uri)?.use {
+                                    bytes = it.readBytes()
+                                }
+                                source = "Downloads/Muse Command/$name"
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                handler.post { log("Kirim hasil: baca file gagal: ${e.message}") }
+                return@Thread
+            }
+            val data = bytes
+            handler.post {
+                when {
+                    data == null -> log(
+                        "Kirim hasil: file $name tidak ketemu/terbaca di " +
+                            "Downloads/Muse Command (mungkin download belum selesai)."
+                    )
+                    data.size > 25 * 1024 * 1024 -> log(
+                        "Kirim hasil: $name ${data.size} byte terlalu besar " +
+                            "untuk lampiran chat (batas prototipe 25 MB)."
+                    )
+                    else -> {
+                        log(
+                            "Kirim hasil ke Muse: $name, ${data.size} byte, " +
+                                "sumber $source. Melampirkan ke composer akun " +
+                                "${activeAccount + 1}…"
+                        )
+                        attachToClaude(name, mime, data)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun attachToClaude(name: String, mime: String, bytes: ByteArray) {
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val note = "[Muse Command] Hasil dari web target terlampir: $name " +
+            "(${bytes.size} byte, tersimpan di Downloads/Muse Command). " +
+            "Tarik file ini ke VM."
+        val js = """
+        (function(){
+          var NAME = ${JSONObject.quote(name)};
+          var MIME = ${JSONObject.quote(mime.ifEmpty { "application/octet-stream" })};
+          var B64 = ${JSONObject.quote(b64)};
+          var NOTE = ${JSONObject.quote(note)};
+          var tries = 0;
+          function bin(){
+            var raw = atob(B64);
+            var arr = new Uint8Array(raw.length);
+            for(var i=0;i<raw.length;i++) arr[i] = raw.charCodeAt(i);
+            return arr;
+          }
+          function attempt(){
+            tries++;
+            var inputs = document.querySelectorAll('input[type="file"]');
+            var input = inputs.length ? inputs[inputs.length-1] : null;
+            if(!input){
+              if(tries < 15){ setTimeout(attempt, 1000); }
+              return;
+            }
+            try {
+              var file = new File([bin()], NAME, {type: MIME});
+              var dt = new DataTransfer();
+              dt.items.add(file);
+              input.files = dt.files;
+              input.dispatchEvent(new Event('change', {bubbles:true}));
+              input.dispatchEvent(new Event('input', {bubbles:true}));
+            } catch(e){ return; }
+            setTimeout(function(){
+              var els = document.querySelectorAll(
+                'textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"]');
+              var box = els.length ? els[els.length-1] : null;
+              if(box){
+                box.focus();
+                if(box.isContentEditable){
+                  document.execCommand('insertText', false, NOTE);
+                } else {
+                  var setter = Object.getOwnPropertyDescriptor(
+                    HTMLTextAreaElement.prototype, 'value');
+                  if(setter && setter.set) setter.set.call(box, NOTE);
+                  else box.value = NOTE;
+                }
+                box.dispatchEvent(new InputEvent('input', {bubbles:true, data:NOTE}));
+              }
+              setTimeout(function(){
+                var btns = document.querySelectorAll('button,[role="button"]');
+                for(var i=0;i<btns.length;i++){
+                  var label = (btns[i].getAttribute('aria-label') ||
+                    btns[i].innerText || '').toLowerCase();
+                  if(/send|kirim/.test(label)){ btns[i].click(); break; }
+                }
+              }, 800);
+            }, 600);
+          }
+          attempt();
+        })();
+        """.trimIndent()
+        museViews[activeAccount].evaluateJavascript(js, null)
+        log("Lampiran disuntikkan ke composer Muse. Belum terbukti di " +
+            "halaman asli — cek chat Muse: kalau file+catatan tidak " +
+            "muncul/terkirim, jalur lampiran belum cocok dan file tetap " +
+            "aman di Downloads/Muse Command/$name.")
+        showTab(0)
+    }
 
     private fun sendToClaude(message: String) {
         val wv = museViews[activeAccount]

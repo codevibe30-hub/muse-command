@@ -38,6 +38,11 @@ Tanpa VM.
    `download` (url atau klik teks/selector).
 5. Hasil tiap langkah masuk log Command dan dikirim balik ke agent Muse
    sebagai pesan lanjutan. Download tersimpan di `Downloads/Muse Command`.
+6. Tombol **Kirim hasil download terakhir ke Muse** di tab Command
+   melampirkan file hasil (gambar/video/file, maks 25 MB) ke chat agent
+   Muse lewat input lampiran composer, supaya agent bisa menariknya ke VM.
+   Tanpa server upload dan tanpa pihak ketiga. Jalur lampiran ini belum
+   terbukti di halaman Muse asli; nama/ukuran/path file tercatat di log.
 
 ## Batas prototipe v0.1
 
